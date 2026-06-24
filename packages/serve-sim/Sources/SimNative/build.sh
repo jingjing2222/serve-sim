@@ -19,8 +19,17 @@ BUILD_DIR="$PKG/.build"
 PRODUCT="serve-sim-native"
 mkdir -p "$OUT_DIR"
 
-if [ ! -d "$PKG/node_modules/node-swift" ]; then
-  echo "node-swift not found at $PKG/node_modules/node-swift (run: bun install)" >&2
+NODE_SWIFT_DIR="$PKG/node_modules/node-swift"
+if [ ! -d "$NODE_SWIFT_DIR" ]; then
+  HOISTED_NODE_SWIFT="$(cd "$PKG/../.." && pwd)/node_modules/node-swift"
+  if [ -d "$HOISTED_NODE_SWIFT" ]; then
+    mkdir -p "$PKG/node_modules"
+    ln -s "$HOISTED_NODE_SWIFT" "$NODE_SWIFT_DIR"
+  fi
+fi
+
+if [ ! -d "$NODE_SWIFT_DIR" ]; then
+  echo "node-swift not found at $NODE_SWIFT_DIR (run: bun install)" >&2
   exit 1
 fi
 

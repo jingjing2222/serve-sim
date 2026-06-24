@@ -26,7 +26,7 @@ import {
   type StreamConfig,
 } from "./simulator";
 
-import { Globe, PanelRight, Upload } from "lucide-react";
+import { Bug, Globe, PanelRight, Upload } from "lucide-react";
 import { ReloadIcon } from "./icons";
 import { AxDomOverlay } from "./components/ax-dom-overlay";
 import { AxStateProvider } from "./components/ax-state-provider";
@@ -46,6 +46,7 @@ import {
   type CodecPreference,
 } from "./components/stream-settings-tool";
 import { WebKitDevtoolsPanel } from "./components/webkit-devtools-panel";
+import { ReactNativeDevtoolsPanel } from "./components/react-native-devtools-panel";
 import { useMediaDrop } from "./hooks/use-media-drop";
 import { useMjpegStream } from "./hooks/use-mjpeg-stream";
 import { useAvccStream } from "./hooks/use-avcc-stream";
@@ -54,6 +55,7 @@ import { useScreenshotToast } from "./hooks/use-screenshot-toast";
 import { useSimulatorResize } from "./hooks/use-simulator-resize";
 import { useUploadToasts } from "./hooks/use-upload-toasts";
 import { useWebKitDevtools } from "./hooks/use-webkit-devtools";
+import { useReactNativeDevtools } from "./hooks/use-react-native-devtools";
 import { useGridDevices } from "./hooks/use-grid-devices";
 import type { DeviceKitChromeDescriptor } from "./utils/grid";
 import {
@@ -107,6 +109,7 @@ function App() {
   });
   const [axOverlayEnabled, setAxOverlayEnabled] = useState(false);
   const [devtoolsOpen, setDevtoolsOpen] = useState(false);
+  const [rnDevtoolsOpen, setRnDevtoolsOpen] = useState(false);
   // Open the sidebar by default when the viewport has room for it beside the
   // simulator; narrow windows keep it collapsed so the device isn't squeezed.
   const [gridOpen, setGridOpen] = useState(() => {
@@ -121,6 +124,7 @@ function App() {
     "right",
   );
   const [selectedDevtoolsTargetId, setSelectedDevtoolsTargetId] = useState<string | null>(null);
+  const [selectedRnDevtoolsTargetId, setSelectedRnDevtoolsTargetId] = useState<string | null>(null);
 
   // Grid device list + boot/shutdown actions, shared by the sidebar and the
   // main placeholder. Endpoints resolve from simEndpoint so this also works in
@@ -300,11 +304,15 @@ function App() {
         setAxOverlayEnabled={setAxOverlayEnabled}
         devtoolsOpen={devtoolsOpen}
         setDevtoolsOpen={setDevtoolsOpen}
+        rnDevtoolsOpen={rnDevtoolsOpen}
+        setRnDevtoolsOpen={setRnDevtoolsOpen}
         gridOpen={gridOpen}
         setGridOpen={setGridOpen}
         gridPanelWidth={gridPanelWidth}
         selectedDevtoolsTargetId={selectedDevtoolsTargetId}
         setSelectedDevtoolsTargetId={setSelectedDevtoolsTargetId}
+        selectedRnDevtoolsTargetId={selectedRnDevtoolsTargetId}
+        setSelectedRnDevtoolsTargetId={setSelectedRnDevtoolsTargetId}
         streaming={streaming}
         setStreaming={setStreaming}
       />
@@ -385,11 +393,15 @@ interface AppWithConfigProps {
   setAxOverlayEnabled: React.Dispatch<React.SetStateAction<boolean>>;
   devtoolsOpen: boolean;
   setDevtoolsOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  rnDevtoolsOpen: boolean;
+  setRnDevtoolsOpen: React.Dispatch<React.SetStateAction<boolean>>;
   gridOpen: boolean;
   setGridOpen: React.Dispatch<React.SetStateAction<boolean>>;
   gridPanelWidth: number;
   selectedDevtoolsTargetId: string | null;
   setSelectedDevtoolsTargetId: React.Dispatch<React.SetStateAction<string | null>>;
+  selectedRnDevtoolsTargetId: string | null;
+  setSelectedRnDevtoolsTargetId: React.Dispatch<React.SetStateAction<string | null>>;
   streaming: boolean;
   setStreaming: (v: boolean) => void;
 }
@@ -404,11 +416,15 @@ function AppWithConfig({
   setAxOverlayEnabled,
   devtoolsOpen,
   setDevtoolsOpen,
+  rnDevtoolsOpen,
+  setRnDevtoolsOpen,
   gridOpen,
   setGridOpen,
   gridPanelWidth,
   selectedDevtoolsTargetId,
   setSelectedDevtoolsTargetId,
+  selectedRnDevtoolsTargetId,
+  setSelectedRnDevtoolsTargetId,
   streaming,
   setStreaming,
 }: AppWithConfigProps) {
@@ -417,7 +433,22 @@ function AppWithConfig({
   }, [deviceName]);
 
   const deviceType: DeviceType = getDeviceType(deviceName);
+  const [currentApp, setCurrentApp] = useState<{ bundleId: string; isReactNative: boolean; pid?: number } | null>(null);
   const devtools = useWebKitDevtools(config.devtoolsEndpoint ?? simEndpoint("devtools"), devtoolsOpen);
+  const rnDevtoolsEndpoint = config.rnDevtoolsEndpoint ?? simEndpoint("rn-devtools");
+  const rnOpenStackFrameEndpoint = (() => {
+    const url = new URL(rnDevtoolsEndpoint, window.location.href);
+    url.search = "";
+    url.hash = "";
+    url.pathname = url.pathname.replace(/\/rn-devtools\/?$/, "/rn-devtools/open-stack-frame");
+    return `${url.pathname}${url.search}`;
+  })();
+  const rnDevtools = useReactNativeDevtools(
+    rnDevtoolsEndpoint,
+    rnDevtoolsOpen && !!currentApp?.isReactNative,
+    currentApp?.bundleId,
+    deviceName,
+  );
 
   useEffect(() => {
     if (!devtoolsOpen) return;
@@ -426,8 +457,19 @@ function AppWithConfig({
   }, [devtoolsOpen, devtools.targets, selectedDevtoolsTargetId, setSelectedDevtoolsTargetId]);
 
   useEffect(() => {
+    if (!rnDevtoolsOpen) return;
+    if (selectedRnDevtoolsTargetId && rnDevtools.targets.some((target) => target.id === selectedRnDevtoolsTargetId)) return;
+    setSelectedRnDevtoolsTargetId(rnDevtools.targets.length > 0 ? rnDevtools.targets[0]!.id : null);
+  }, [rnDevtoolsOpen, rnDevtools.targets, selectedRnDevtoolsTargetId, setSelectedRnDevtoolsTargetId]);
+
+  useEffect(() => {
+    if (rnDevtoolsOpen && !currentApp?.isReactNative) setRnDevtoolsOpen(false);
+  }, [currentApp?.isReactNative, rnDevtoolsOpen, setRnDevtoolsOpen]);
+
+  useEffect(() => {
     setSelectedDevtoolsTargetId(null);
-  }, [config.device, setSelectedDevtoolsTargetId]);
+    setSelectedRnDevtoolsTargetId(null);
+  }, [config.device, setSelectedDevtoolsTargetId, setSelectedRnDevtoolsTargetId]);
 
   // Prefer H.264 (AVCC via WebCodecs) when the browser supports it; otherwise
   // fall back to MJPEG. The MJPEG reader stays dormant (null url) under AVCC so
@@ -664,7 +706,6 @@ function AppWithConfig({
   }, [sendWs]);
 
   // Subscribe to app-state SSE.
-  const [currentApp, setCurrentApp] = useState<{ bundleId: string; isReactNative: boolean; pid?: number } | null>(null);
   // Start with the tools panel open when the viewport has room for it beside
   // the simulator (typical device frame ≈ 420px plus page/panel gutters);
   // smaller windows keep it closed so the device isn't squeezed on load.
@@ -682,6 +723,12 @@ function AppWithConfig({
   );
   const { width: devtoolsPanelWidth, onPointerDown: onDevtoolsResize } = useResizableWidth(
     "serve-sim:devtools-panel-width",
+    DEVTOOLS_PANEL_WIDTH,
+    420,
+    1400,
+  );
+  const { width: rnDevtoolsPanelWidth, onPointerDown: onRnDevtoolsResize } = useResizableWidth(
+    "serve-sim:rn-devtools-panel-width",
     DEVTOOLS_PANEL_WIDTH,
     420,
     1400,
@@ -857,7 +904,9 @@ function AppWithConfig({
     const shiftNeeded = 2 * overlap;
     return shiftNeeded <= panelWidthPx + PANEL_GAP ? shiftNeeded : 0;
   };
-  const rightPanelWidthPx = devtoolsOpen
+  const rightPanelWidthPx = rnDevtoolsOpen
+    ? rnDevtoolsPanelWidth
+    : devtoolsOpen
     ? devtoolsPanelWidth
     : panelOpen
     ? toolsPanelWidth
@@ -1104,13 +1153,14 @@ function AppWithConfig({
       {/* The left device sidebar + its rail live in App so they persist across
           stream swaps; AppWithConfig only renders the streaming-specific UI. */}
 
-      {/* Right-edge rail: tools + WebKit DevTools. */}
+      {/* Right-edge rail: tools + WebKit/RN DevTools. */}
       <div
-        className={`fixed top-3 right-3 flex flex-col gap-1 p-1 bg-panel-bg border border-white/8 rounded-[10px] backdrop-blur-[12px] [-webkit-backdrop-filter:blur(12px)] [transition:opacity_0.18s_ease] z-40 ${(panelOpen || devtoolsOpen) ? "opacity-0 pointer-events-none" : "opacity-100 pointer-events-auto"}`}
+        className={`fixed top-3 right-3 flex flex-col gap-1 p-1 bg-panel-bg border border-white/8 rounded-[10px] backdrop-blur-[12px] [-webkit-backdrop-filter:blur(12px)] [transition:opacity_0.18s_ease] z-40 ${(panelOpen || devtoolsOpen || rnDevtoolsOpen) ? "opacity-0 pointer-events-none" : "opacity-100 pointer-events-auto"}`}
       >
         <button
           onClick={() => {
             setDevtoolsOpen(false);
+            setRnDevtoolsOpen(false);
             setPanelOpen((o) => !o);
           }}
           className="w-[30px] h-[30px] flex items-center justify-center bg-transparent border-none rounded-md text-[#8e8e93] cursor-pointer [transition:background_0.15s_ease,color_0.15s_ease] hover:bg-white/8 hover:text-white"
@@ -1123,6 +1173,7 @@ function AppWithConfig({
         <button
           onClick={() => {
             setPanelOpen(false);
+            setRnDevtoolsOpen(false);
             setDevtoolsOpen((o) => !o);
           }}
           className="w-[30px] h-[30px] flex items-center justify-center bg-transparent border-none rounded-md text-[#8e8e93] cursor-pointer [transition:background_0.15s_ease,color_0.15s_ease] hover:bg-white/8 hover:text-white"
@@ -1131,6 +1182,25 @@ function AppWithConfig({
           title="WebKit DevTools"
         >
           <Globe size={18} strokeWidth={1.75} />
+        </button>
+        <button
+          onClick={() => {
+            if (!currentApp?.isReactNative) return;
+            setPanelOpen(false);
+            setDevtoolsOpen(false);
+            setRnDevtoolsOpen((o) => !o);
+          }}
+          className={`w-[30px] h-[30px] flex items-center justify-center bg-transparent border-none rounded-md cursor-pointer [transition:background_0.15s_ease,color_0.15s_ease] ${
+            currentApp?.isReactNative
+              ? "text-[#8e8e93] hover:bg-white/8 hover:text-white"
+              : "text-[#5a5a60] cursor-not-allowed"
+          }`}
+          aria-label="Open React Native DevTools"
+          aria-pressed={rnDevtoolsOpen}
+          aria-disabled={!currentApp?.isReactNative}
+          title={currentApp?.isReactNative ? "React Native DevTools" : "React Native app not detected"}
+        >
+          <Bug size={18} strokeWidth={1.75} />
         </button>
       </div>
 
@@ -1172,6 +1242,24 @@ function AppWithConfig({
         visible={devtoolsOpen}
         onPointerDown={onDevtoolsResize}
         ariaLabel="Resize WebKit DevTools panel"
+      />
+      <ReactNativeDevtoolsPanel
+        open={rnDevtoolsOpen}
+        onClose={() => setRnDevtoolsOpen(false)}
+        targets={rnDevtools.targets}
+        selectedTargetId={selectedRnDevtoolsTargetId}
+        onSelectTarget={setSelectedRnDevtoolsTargetId}
+        loading={rnDevtools.loading}
+        error={rnDevtools.error}
+        onRefresh={() => void rnDevtools.refresh()}
+        openStackFrameEndpoint={rnOpenStackFrameEndpoint}
+        width={rnDevtoolsPanelWidth}
+      />
+      <ResizeHandle
+        panelWidth={rnDevtoolsPanelWidth}
+        visible={rnDevtoolsOpen}
+        onPointerDown={onRnDevtoolsResize}
+        ariaLabel="Resize React Native DevTools panel"
       />
     </div>
     </AxStateProvider>

@@ -225,6 +225,25 @@ server.on("upgrade", (req, socket, head) => middleware.handleUpgrade(req, socket
 
 If you enable `proxyHelpers` but don't wire `upgrade`, the page still loads video over HTTP but loses simulator input and DevTools (their sockets never reach the proxy). When terminating TLS at a reverse proxy, forward `X-Forwarded-Proto` so the helper URLs use `https`/`wss` and avoid mixed-content blocks.
 
+### React Native DevTools
+
+When the middleware is mounted on Metro or another server that already exposes React Native's dev middleware, the preview can open React Native DevTools for the foreground Hermes app. The panel reads Metro's `/json/list`, proxies `/inspector/debug` through the preview origin, and opens local stack-frame links in your editor. Bundle URLs are resolved through Metro's `/symbolicate` endpoint before launching `REACT_EDITOR`, `VISUAL`, `EDITOR`, or macOS `open`.
+
+```ts
+app.use(simMiddleware({ basePath: "/.sim" }));
+```
+
+If Metro is on a different local origin, pass it explicitly. To disable the RN DevTools routes, pass `false`:
+
+```ts
+app.use(simMiddleware({
+  basePath: "/.sim",
+  reactNativeDevtools: { metroUrl: "http://127.0.0.1:8081" },
+}));
+
+app.use(simMiddleware({ basePath: "/.sim", reactNativeDevtools: false }));
+```
+
 ## How it works
 
 ```

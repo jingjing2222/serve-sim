@@ -1,7 +1,8 @@
 import { readdirSync, readFileSync, existsSync, unlinkSync, watch, type FSWatcher } from "fs";
 import { execSync, spawn, exec, execFile, type ChildProcess, type ExecException } from "child_process";
 import { tmpdir } from "os";
-import { join } from "path";
+import { basename, join } from "path";
+import { fileURLToPath } from "url";
 import { createServer as createNetServer } from "net";
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import type { IncomingMessage, ServerResponse } from "http";
@@ -97,8 +98,47 @@ type ReleaseRequestBody = { targetId?: string };
 type HighlightRequestBody = { targetId?: string; on?: boolean };
 type ExecRequestBody = { command?: string };
 
+export type ReactNativeEditorLocation = {
+  file: string;
+  lineNumber?: number;
+  column?: number;
+};
+
+type ReactNativeEditorRequestLocation =
+  | ({ kind: "file" } & ReactNativeEditorLocation)
+  | { kind: "bundle"; bundleUrl: string; lineNumber?: number; column?: number };
+
 /** Re-exported alias for the canonical device-state record in `./state`. */
 export type ServeSimState = ServeSimDeviceState;
+
+export type ReactNativeDevtoolsOptions = {
+  /**
+   * Metro/dev-server origin hosting React Native's dev middleware. When
+   * omitted, serve-sim assumes it is mounted into that server and uses the
+   * request's own origin.
+   */
+  metroUrl?: string;
+  /**
+   * Opens source locations requested by React Native DevTools. Defaults to
+   * launching REACT_EDITOR/VISUAL/EDITOR, then macOS `open`.
+   */
+  openEditor?: false | ((location: ReactNativeEditorLocation) => void | Promise<void>);
+};
+
+type ReactNativeDevtoolsTarget = {
+  id: string;
+  title: string;
+  description?: string;
+  appId?: string;
+  type: string;
+  deviceName?: string;
+  webSocketDebuggerUrl: string;
+  devtoolsFrontendUrl: string;
+  reactNative?: {
+    logicalDeviceId?: string;
+    capabilities?: Record<string, unknown>;
+  };
+};
 
 const axStreamerCache = createAxStreamerCache();
 
@@ -402,6 +442,10 @@ function devtoolsProxyPrefix(base: string): string {
   return `${base === "/" ? "" : base}/devtools`;
 }
 
+function reactNativeDevtoolsProxyPrefix(base: string): string {
+  return `${base === "/" ? "" : base}/rn-devtools`;
+}
+
 function devtoolsProxyTarget(rawUrl: string, prefix: string): { upstreamPath: string } | null {
   const parsed = new URL(rawUrl, "http://serve-sim.local");
   if (!parsed.pathname.startsWith(`${prefix}/page/`)) {
@@ -409,6 +453,14 @@ function devtoolsProxyTarget(rawUrl: string, prefix: string): { upstreamPath: st
   }
   const suffix = parsed.pathname.slice(prefix.length);
   return { upstreamPath: `/devtools${suffix}${parsed.search}` };
+}
+
+function reactNativeDevtoolsProxyTarget(rawUrl: string, prefix: string): { upstreamPath: string } | null {
+  const parsed = new URL(rawUrl, "http://serve-sim.local");
+  if (parsed.pathname !== `${prefix}/inspector/debug`) {
+    return null;
+  }
+  return { upstreamPath: `/inspector/debug${parsed.search}` };
 }
 
 function helperProxyTarget(rawUrl: string, prefix: string): { device: string | null; upstreamPath: string } | null {
@@ -536,10 +588,16 @@ function writeWebSocketAccept(req: SimReq, socket: Socket): boolean {
   return true;
 }
 
-function bridgeWebSocketFrames(req: SimReq, socket: Socket, head: Buffer, upstreamUrl: string): void {
+function bridgeWebSocketFrames(
+  req: SimReq,
+  socket: Socket,
+  head: Buffer,
+  upstreamUrl: string,
+  upstreamOptions?: { headers?: Record<string, string> },
+): void {
   if (!writeWebSocketAccept(req, socket)) return;
 
-  const upstream = new WebSocket(upstreamUrl);
+  const upstream = new WebSocket(upstreamUrl, upstreamOptions);
   upstream.binaryType = "arraybuffer";
   let upstreamOpen = false;
   let closed = false;
@@ -752,6 +810,7 @@ export function previewConfigForState(
   appStateEndpoint: string;
   axEndpoint: string;
   devtoolsEndpoint: string;
+  rnDevtoolsEndpoint: string;
   serveSimBin: string;
   gridApiEndpoint: string;
   gridStartEndpoint: string;
@@ -769,6 +828,7 @@ export function previewConfigForState(
     appStateEndpoint: endpoint(base, "/appstate", state.device),
     axEndpoint: endpoint(base, "/ax", state.device),
     devtoolsEndpoint: endpoint(base, "/devtools", state.device),
+    rnDevtoolsEndpoint: endpoint(base, "/rn-devtools", state.device),
     serveSimBin,
     gridApiEndpoint: gridApiBase,
     gridStartEndpoint: gridApiBase + "/start",
@@ -923,6 +983,448 @@ function devtoolsFrontendUrl(
   const url = new URL(`${frontendBase}/inspector.html`, "http://serve-sim.local");
   url.searchParams.set(wsParamName, `${wsTargetBase}/page/${encodeURIComponent(targetId)}`);
   return `${url.pathname}${url.search}`;
+}
+
+function normalizeMetroUrl(value: string): URL {
+  const url = new URL(value);
+  url.pathname = url.pathname.replace(/\/+$/, "");
+  url.search = "";
+  url.hash = "";
+  return url;
+}
+
+function metroEndpoint(metroUrl: URL, path: string): URL {
+  const basePath = metroUrl.pathname === "/" ? "" : metroUrl.pathname.replace(/\/+$/, "");
+  return new URL(`${basePath}${path}`, metroUrl);
+}
+
+function metroUrlForRequest(
+  req: SimReq,
+  option: ReactNativeDevtoolsOptions | false | undefined,
+): URL | null {
+  if (option === false) return null;
+  if (option?.metroUrl) return normalizeMetroUrl(option.metroUrl);
+  const host = hostForRequest(req);
+  if (!host) return null;
+  return normalizeMetroUrl(`${httpProtocolForRequest(req)}://${host}`);
+}
+
+function targetWebSocketPath(webSocketDebuggerUrl: string): string | null {
+  try {
+    const url = new URL(webSocketDebuggerUrl);
+    return `${url.pathname}${url.search}${url.hash}`;
+  } catch {
+    return null;
+  }
+}
+
+function reactNativeDevtoolsFrontendUrl(
+  frontendBase: string,
+  wsParamName: "ws" | "wss",
+  wsTargetBase: string,
+  webSocketDebuggerUrl: string,
+): string {
+  const wsPath = targetWebSocketPath(webSocketDebuggerUrl) ?? "/inspector/debug";
+  const url = new URL(`${frontendBase}/debugger-frontend/rn_fusebox.html`, "http://serve-sim.local");
+  url.searchParams.set(wsParamName, `${wsTargetBase}${wsPath}`);
+  url.searchParams.set("sources.hide_add_folder", "true");
+  return `${url.pathname}${url.search}`;
+}
+
+const RN_DEVTOOLS_EMBEDDER_BRIDGE = `
+<script>
+(() => {
+  const SOURCE = "serve-sim:rn-devtools";
+  const isEditorUrl = (value) => typeof value === "string" && (
+    value.startsWith("file://") ||
+    value.startsWith("/") ||
+    /^[A-Za-z]:[\\\\/]/.test(value) ||
+    value.startsWith("vscode://file/") ||
+    /\\/[^/?#]+\\.bundle(?:[?#:]|$)/.test(value)
+  );
+  const send = (method, args, payload) => {
+    try {
+      window.parent.postMessage({ source: SOURCE, method, args, payload }, window.location.origin);
+    } catch {}
+  };
+  const patch = () => {
+    const devtoolsHost = window.DevToolsHost;
+    if (devtoolsHost && typeof devtoolsHost.sendMessageToEmbedder === "function" && !devtoolsHost.__serveSimEditorBridge) {
+      const original = devtoolsHost.sendMessageToEmbedder.bind(devtoolsHost);
+      devtoolsHost.sendMessageToEmbedder = (raw) => {
+        let message = raw;
+        try {
+          if (typeof raw === "string") message = JSON.parse(raw);
+        } catch {}
+        const method = message && typeof message === "object" ? message.method : undefined;
+        const args = message && typeof message === "object" ? (message.args || message.params || []) : [];
+        if (method === "openInNewTab" && isEditorUrl(args && args[0])) {
+          send(method, args, message);
+          return;
+        }
+        return original(raw);
+      };
+      Object.defineProperty(devtoolsHost, "__serveSimEditorBridge", { value: true });
+    }
+
+    const inspectorHost = window.InspectorFrontendHost;
+    if (inspectorHost && typeof inspectorHost.openInNewTab === "function" && !inspectorHost.__serveSimEditorBridge) {
+      const original = inspectorHost.openInNewTab.bind(inspectorHost);
+      inspectorHost.openInNewTab = (url) => {
+        if (isEditorUrl(url)) {
+          send("openInNewTab", [url], { method: "openInNewTab", args: [url] });
+          return;
+        }
+        return original(url);
+      };
+      Object.defineProperty(inspectorHost, "__serveSimEditorBridge", { value: true });
+    }
+  };
+  patch();
+  window.setInterval(patch, 250);
+})();
+</script>`;
+
+function injectReactNativeDevtoolsBridge(html: string): string {
+  if (html.includes("serve-sim:rn-devtools")) return html;
+  if (html.includes("</head>")) {
+    return html.replace("</head>", `${RN_DEVTOOLS_EMBEDDER_BRIDGE}\n</head>`);
+  }
+  return `${RN_DEVTOOLS_EMBEDDER_BRIDGE}\n${html}`;
+}
+
+function proxiedReactNativeTarget(
+  target: ReactNativeDevtoolsTarget,
+  frontendBase: string,
+  wsProtocol: "ws" | "wss",
+  wsTargetBase: string,
+): ReactNativeDevtoolsTarget {
+  const wsPath = targetWebSocketPath(target.webSocketDebuggerUrl) ?? "/inspector/debug";
+  return {
+    ...target,
+    webSocketDebuggerUrl: `${wsProtocol}://${wsTargetBase}${wsPath}`,
+    devtoolsFrontendUrl: reactNativeDevtoolsFrontendUrl(frontendBase, wsProtocol, wsTargetBase, target.webSocketDebuggerUrl),
+  };
+}
+
+function sortReactNativeTargets(
+  targets: ReactNativeDevtoolsTarget[],
+  foregroundBundleId: string | null,
+  deviceName: string | null,
+): ReactNativeDevtoolsTarget[] {
+  return targets.map((target, index) => ({ target, index })).sort((a, b) => {
+    const aBundle = foregroundBundleId && a.target.appId === foregroundBundleId ? 0 : 1;
+    const bBundle = foregroundBundleId && b.target.appId === foregroundBundleId ? 0 : 1;
+    if (aBundle !== bBundle) return aBundle - bBundle;
+    const aDevice = deviceName && a.target.deviceName === deviceName ? 0 : 1;
+    const bDevice = deviceName && b.target.deviceName === deviceName ? 0 : 1;
+    if (aDevice !== bDevice) return aDevice - bDevice;
+    return b.index - a.index;
+  }).map(({ target }) => {
+    return target;
+  });
+}
+
+function isLocalRequest(req: SimReq): boolean {
+  const host = hostForRequest(req);
+  if (!host) return false;
+  try {
+    const hostname = new URL(`http://${host}`).hostname.replace(/^\[|\]$/g, "");
+    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+  } catch {
+    return false;
+  }
+}
+
+function positiveInteger(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    const parsed = Number(value);
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
+  return undefined;
+}
+
+function stripLocationSuffix(value: string): { file: string; lineNumber?: number; column?: number } {
+  let file = value;
+  let column: number | undefined;
+  let lineNumber: number | undefined;
+  const columnMatch = /:(\d+)$/.exec(file);
+  if (columnMatch) {
+    const withoutColumn = file.slice(0, -columnMatch[0].length);
+    if (!existsSync(file) && withoutColumn) {
+      file = withoutColumn;
+      column = Number(columnMatch[1]);
+    }
+  }
+  const lineMatch = /:(\d+)$/.exec(file);
+  if (lineMatch) {
+    const withoutLine = file.slice(0, -lineMatch[0].length);
+    if (!existsSync(file) && withoutLine) {
+      file = withoutLine;
+      lineNumber = Number(lineMatch[1]);
+    }
+  }
+  return { file, lineNumber, column };
+}
+
+function stripTrailingLineColumn(value: string): { value: string; lineNumber?: number; column?: number } {
+  let next = value;
+  let column: number | undefined;
+  let lineNumber: number | undefined;
+  const columnMatch = /:(\d+)$/.exec(next);
+  if (columnMatch) {
+    next = next.slice(0, -columnMatch[0].length);
+    column = Number(columnMatch[1]);
+  }
+  const lineMatch = /:(\d+)$/.exec(next);
+  if (lineMatch) {
+    next = next.slice(0, -lineMatch[0].length);
+    lineNumber = Number(lineMatch[1]);
+  }
+  return { value: next, lineNumber, column };
+}
+
+function parseEditorUrl(value: string): ReactNativeEditorRequestLocation | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const withSuffix = stripTrailingLineColumn(trimmed);
+  try {
+    const url = new URL(withSuffix.value);
+    if (url.protocol === "file:") {
+      const parsed = stripLocationSuffix(fileURLToPath(url));
+      return {
+        kind: "file",
+        file: parsed.file,
+        lineNumber: parsed.lineNumber ?? withSuffix.lineNumber,
+        column: parsed.column ?? withSuffix.column,
+      };
+    }
+    if (url.protocol === "vscode:" && url.hostname === "file") {
+      const parsed = stripLocationSuffix(decodeURIComponent(url.pathname));
+      return {
+        kind: "file",
+        file: parsed.file,
+        lineNumber: parsed.lineNumber ?? withSuffix.lineNumber,
+        column: parsed.column ?? withSuffix.column,
+      };
+    }
+    if (url.protocol === "http:" || url.protocol === "https:") {
+      return {
+        kind: "bundle",
+        bundleUrl: withSuffix.value,
+        lineNumber: withSuffix.lineNumber,
+        column: withSuffix.column,
+      };
+    }
+    return null;
+  } catch {}
+  const parsed = stripLocationSuffix(trimmed);
+  return { kind: "file", ...parsed };
+}
+
+function parseReactNativeEditorLocation(body: Buffer): ReactNativeEditorRequestLocation {
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(body.toString("utf-8")) as Record<string, unknown>;
+  } catch {
+    throw new Error("Expected JSON body");
+  }
+  const fileSource = typeof payload.file === "string"
+    ? payload.file
+    : typeof payload.fileName === "string"
+      ? payload.fileName
+      : typeof payload.url === "string"
+        ? payload.url
+        : typeof payload.href === "string"
+          ? payload.href
+          : "";
+  const parsed = parseEditorUrl(fileSource);
+  if (!parsed) throw new Error("Expected a local file URL or absolute path");
+
+  const lineNumber =
+    positiveInteger(payload.lineNumber) ??
+    positiveInteger(payload.line) ??
+    parsed.lineNumber;
+  const column =
+    positiveInteger(payload.column) ??
+    positiveInteger(payload.columnNumber) ??
+    parsed.column;
+  if (parsed.kind === "bundle") {
+    return {
+      kind: "bundle",
+      bundleUrl: parsed.bundleUrl,
+      ...(lineNumber ? { lineNumber } : {}),
+      ...(column ? { column } : {}),
+    };
+  }
+
+  const file = parsed.file;
+  if (!file.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(file)) {
+    throw new Error("Expected an absolute local file path");
+  }
+  if (!existsSync(file)) throw new Error(`Source file does not exist: ${file}`);
+  return {
+    kind: "file",
+    file,
+    ...(lineNumber ? { lineNumber } : {}),
+    ...(column ? { column } : {}),
+  };
+}
+
+async function symbolicateReactNativeBundleLocation(
+  location: Extract<ReactNativeEditorRequestLocation, { kind: "bundle" }>,
+  metroUrl: URL | null,
+): Promise<ReactNativeEditorLocation> {
+  if (!metroUrl) throw new Error("Unable to resolve Metro URL for symbolication");
+  if (!location.lineNumber) throw new Error("Expected a bundle lineNumber for symbolication");
+  const symbolicateUrl = metroEndpoint(metroUrl, "/symbolicate");
+  const frame = {
+    file: location.bundleUrl,
+    methodName: "unknown",
+    lineNumber: location.lineNumber,
+    column: location.column ?? 0,
+  };
+  const response = await fetch(symbolicateUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({ stack: [frame] }),
+    signal: AbortSignal.timeout(5_000),
+  });
+  if (!response.ok) throw new Error(`Metro /symbolicate returned ${response.status}`);
+  const json = await response.json() as {
+    stack?: Array<{ file?: string; lineNumber?: number; column?: number }>;
+    codeFrame?: { fileName?: string; location?: { row?: number; column?: number } };
+  };
+  const symbolicated = json.stack?.[0];
+  const file = symbolicated?.file ?? json.codeFrame?.fileName;
+  const lineNumber = positiveInteger(symbolicated?.lineNumber) ?? positiveInteger(json.codeFrame?.location?.row);
+  const column = positiveInteger(symbolicated?.column) ?? positiveInteger(json.codeFrame?.location?.column);
+  if (!file) throw new Error("Metro /symbolicate did not return a source file");
+  const parsed = parseEditorUrl(file);
+  if (!parsed || parsed.kind !== "file") throw new Error("Metro /symbolicate returned a non-local source file");
+  if (!existsSync(parsed.file)) throw new Error(`Source file does not exist: ${parsed.file}`);
+  return {
+    file: parsed.file,
+    ...(lineNumber ? { lineNumber } : {}),
+    ...(column ? { column } : {}),
+  };
+}
+
+async function resolveReactNativeEditorLocation(
+  location: ReactNativeEditorRequestLocation,
+  metroUrl: URL | null,
+): Promise<ReactNativeEditorLocation> {
+  if (location.kind === "bundle") return symbolicateReactNativeBundleLocation(location, metroUrl);
+  const { kind: _kind, ...fileLocation } = location;
+  return fileLocation;
+}
+
+function parseCommandLine(value: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let quote: "\"" | "'" | null = null;
+  let escaped = false;
+  for (const ch of value.trim()) {
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === "\"" || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current) {
+        parts.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current) parts.push(current);
+  return parts;
+}
+
+function editorLocationArg(location: ReactNativeEditorLocation): string {
+  const line = location.lineNumber ? `:${location.lineNumber}` : "";
+  const column = location.column ? `:${location.column}` : "";
+  return `${location.file}${line}${column}`;
+}
+
+function editorArgs(command: string, baseArgs: string[], location: ReactNativeEditorLocation): string[] {
+  const name = basename(command).toLowerCase();
+  const lineArg = editorLocationArg(location);
+  if (["code", "code-insiders", "cursor", "windsurf"].includes(name)) {
+    return [...baseArgs, "-g", lineArg];
+  }
+  if (["subl", "atom", "zed"].includes(name)) {
+    return [...baseArgs, lineArg];
+  }
+  if (["vim", "nvim"].includes(name)) {
+    return [...baseArgs, ...(location.lineNumber ? [`+${location.lineNumber}`] : []), location.file];
+  }
+  if (["emacs", "emacsclient"].includes(name)) {
+    const position = location.lineNumber
+      ? `+${location.lineNumber}${location.column ? `:${location.column}` : ""}`
+      : null;
+    return [...baseArgs, ...(position ? [position] : []), location.file];
+  }
+  return [...baseArgs, location.file];
+}
+
+function spawnDetached(command: string, args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.once("error", reject);
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+async function openReactNativeEditorLocation(
+  location: ReactNativeEditorLocation,
+  option: ReactNativeDevtoolsOptions | false | undefined,
+): Promise<void> {
+  if (option && option.openEditor === false) {
+    throw new Error("React Native editor jump is disabled");
+  }
+  if (option && typeof option.openEditor === "function") {
+    await option.openEditor(location);
+    return;
+  }
+
+  const configuredEditor = process.env.REACT_EDITOR || process.env.VISUAL || process.env.EDITOR;
+  if (configuredEditor) {
+    const [command, ...baseArgs] = parseCommandLine(configuredEditor);
+    if (!command) throw new Error("Editor command is empty");
+    await spawnDetached(command, editorArgs(command, baseArgs, location));
+    return;
+  }
+  if (process.platform === "darwin") {
+    await spawnDetached("open", [location.file]);
+    return;
+  }
+  throw new Error("Set REACT_EDITOR, VISUAL, or EDITOR to enable editor jump");
 }
 
 let _html: string | null = null;
@@ -1122,6 +1624,11 @@ export interface SimMiddlewareOptions {
    * "Embed in your dev server" section.
    */
   proxyHelpers?: boolean;
+  /**
+   * React Native DevTools integration. Defaults to same-origin Metro/dev
+   * middleware; pass `false` to hide/disable the RN DevTools endpoints.
+   */
+  reactNativeDevtools?: false | ReactNativeDevtoolsOptions;
   /** Test hook for supplying a fake inspect-webkit bridge. */
   inspectWebKitBridge?: () => Promise<WebKitBridge>;
 }
@@ -1152,7 +1659,9 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
   const base = (options?.basePath ?? "/.sim").replace(/\/+$/, "");
   const helperPrefix = helperProxyPrefix(base);
   const devtoolsPrefix = devtoolsProxyPrefix(base);
+  const rnDevtoolsPrefix = reactNativeDevtoolsProxyPrefix(base);
   const proxyHelpers = options?.proxyHelpers ?? false;
+  const rnDevtoolsEnabled = options?.reactNativeDevtools !== false;
   const getInspectWebKitBridge = options?.inspectWebKitBridge ?? ensureInspectWebKitBridge;
   // Per-process random token. Anyone who can read the preview HTML same-origin
   // can call /exec; cross-origin pages and LAN clients cannot, because they
@@ -1183,6 +1692,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     const url = qIndex === -1 ? rawUrl : rawUrl.slice(0, qIndex);
     const selectedDevice = queryDevice(rawUrl) ?? options?.device ?? null;
     const devtoolsFrontendBase = base === "/" ? "/devtools-frontend" : `${base}/devtools-frontend`;
+    const rnDevtoolsFrontendBase = rnDevtoolsPrefix;
 
     const helperTarget = helperProxyTarget(rawUrl, helperPrefix);
     if (helperTarget) {
@@ -1224,6 +1734,45 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
         } catch (err) {
           res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
           res.end(err instanceof Error ? err.message : "Failed to load DevTools frontend");
+        }
+      })();
+      return;
+    }
+
+    if (rnDevtoolsEnabled && (url === `${rnDevtoolsFrontendBase}/debugger-frontend` || url.startsWith(`${rnDevtoolsFrontendBase}/debugger-frontend/`))) {
+      (async () => {
+        const assetPath = url === `${rnDevtoolsFrontendBase}/debugger-frontend`
+          ? ""
+          : url.slice(`${rnDevtoolsFrontendBase}/debugger-frontend`.length);
+        if (assetPath.split("/").some((seg) => seg === "..")) {
+          res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Invalid asset path");
+          return;
+        }
+        const metroUrl = metroUrlForRequest(req, options?.reactNativeDevtools);
+        if (!metroUrl) {
+          res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Unable to resolve Metro URL");
+          return;
+        }
+        try {
+          const upstreamUrl = metroEndpoint(metroUrl, `/debugger-frontend${assetPath}${qIndex === -1 ? "" : rawUrl.slice(qIndex)}`);
+          const upstream = await fetch(upstreamUrl);
+          const headers: Record<string, string> = {
+            "Cache-Control": upstream.headers.get("cache-control") ?? "no-store",
+          };
+          const contentType = upstream.headers.get("content-type");
+          if (contentType) headers["Content-Type"] = contentType;
+          const isHtml = assetPath.endsWith(".html") || contentType?.includes("text/html");
+          res.writeHead(upstream.status, headers);
+          if (upstream.ok && isHtml) {
+            res.end(injectReactNativeDevtoolsBridge(await upstream.text()));
+          } else {
+            res.end(Buffer.from(await upstream.arrayBuffer()));
+          }
+        } catch (err) {
+          res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end(err instanceof Error ? err.message : "Failed to load React Native DevTools frontend");
         }
       })();
       return;
@@ -1474,6 +2023,85 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
           }));
         }
       })();
+      return;
+    }
+
+    if (rnDevtoolsEnabled && url === base + "/rn-devtools") {
+      (async () => {
+        const metroUrl = metroUrlForRequest(req, options?.reactNativeDevtools);
+        if (!metroUrl) {
+          res.writeHead(502, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Unable to resolve Metro URL" }));
+          return;
+        }
+        try {
+          const params = new URLSearchParams(qIndex === -1 ? "" : rawUrl.slice(qIndex + 1));
+          const foregroundBundleId = params.get("bundleId");
+          const listUrl = metroEndpoint(metroUrl, "/json/list");
+          const listRes = await fetch(listUrl, { headers: { Accept: "application/json" } });
+          if (!listRes.ok) throw new Error(`Metro /json/list returned ${listRes.status}`);
+          const rawTargets = await listRes.json() as ReactNativeDevtoolsTarget[];
+          const deviceName = params.get("deviceName");
+          const targets = sortReactNativeTargets(
+            rawTargets.filter((target) => target?.reactNative && target.webSocketDebuggerUrl),
+            foregroundBundleId,
+            deviceName,
+          );
+          const wsProtocol = websocketProtocolForRequest(req);
+          const host = hostForRequest(req) ?? metroUrl.host;
+          const wsTargetBase = `${host}${rnDevtoolsPrefix}`;
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+          });
+          res.end(JSON.stringify({
+            metroUrl: metroUrl.origin,
+            targets: targets.map((target) =>
+              proxiedReactNativeTarget(target, rnDevtoolsFrontendBase, wsProtocol, wsTargetBase),
+            ),
+          }));
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            error: err instanceof Error ? err.message : "Failed to list React Native DevTools targets",
+          }));
+        }
+      })();
+      return;
+    }
+
+    if (rnDevtoolsEnabled && url === base + "/rn-devtools/open-stack-frame" && req.method === "POST") {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer | string) => {
+        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      });
+      req.on("end", async () => {
+        if (!isLocalRequest(req)) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Editor jump is only available from localhost" }));
+          return;
+        }
+        try {
+          const requestedLocation = parseReactNativeEditorLocation(Buffer.concat(chunks));
+          const metroUrl = requestedLocation.kind === "bundle"
+            ? metroUrlForRequest(req, options?.reactNativeDevtools)
+            : null;
+          const location = await resolveReactNativeEditorLocation(requestedLocation, metroUrl);
+          await openReactNativeEditorLocation(location, options?.reactNativeDevtools);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, location }));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "Failed to open stack frame";
+          const status = message.includes("does not exist") ? 404
+            : message.includes("disabled") ? 501
+              : message.includes("Expected") ? 400
+                : 500;
+          res.writeHead(status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            error: message,
+          }));
+        }
+      });
       return;
     }
 
@@ -1845,6 +2473,9 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     const selectedDevice = queryDevice(rawUrl) ?? options?.device ?? null;
     const helperTarget = helperProxyTarget(rawUrl, helperPrefix);
     const devtoolsTarget = devtoolsProxyTarget(rawUrl, devtoolsPrefix);
+    const rnDevtoolsTarget = rnDevtoolsEnabled
+      ? reactNativeDevtoolsProxyTarget(rawUrl, rnDevtoolsPrefix)
+      : null;
     if (devtoolsTarget) {
       (async () => {
         try {
@@ -1855,6 +2486,19 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
           socket.end(`HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${message}`);
         }
       })();
+      return;
+    }
+    if (rnDevtoolsTarget) {
+      const metroUrl = metroUrlForRequest(req, options?.reactNativeDevtools);
+      if (!metroUrl) {
+        socket.end("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nUnable to resolve Metro URL");
+        return;
+      }
+      const upstreamProtocol = metroUrl.protocol === "https:" ? "wss" : "ws";
+      const upstreamUrl = `${upstreamProtocol}://${metroUrl.host}${metroEndpoint(metroUrl, rnDevtoolsTarget.upstreamPath).pathname}${metroEndpoint(metroUrl, rnDevtoolsTarget.upstreamPath).search}`;
+      bridgeWebSocketFrames(req, socket, head, upstreamUrl, {
+        headers: { Origin: metroUrl.origin },
+      });
       return;
     }
     if (!helperTarget) {

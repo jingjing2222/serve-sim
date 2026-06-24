@@ -50,6 +50,7 @@ describe("previewConfigForState", () => {
       appStateEndpoint: "/preview/appstate?device=DEVICE-B",
       axEndpoint: "/preview/ax?device=DEVICE-B",
       devtoolsEndpoint: "/preview/devtools?device=DEVICE-B",
+      rnDevtoolsEndpoint: "/preview/rn-devtools?device=DEVICE-B",
       serveSimBin: "/bin/serve-sim",
       gridApiEndpoint: "/preview/grid/api",
       gridStartEndpoint: "/preview/grid/api/start",

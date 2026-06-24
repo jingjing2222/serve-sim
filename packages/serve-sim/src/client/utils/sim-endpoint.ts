@@ -11,6 +11,7 @@ declare global {
       axEndpoint?: string;
       appStateEndpoint?: string;
       devtoolsEndpoint?: string;
+      rnDevtoolsEndpoint?: string;
       gridApiEndpoint?: string;
       gridStartEndpoint?: string;
       gridShutdownEndpoint?: string;

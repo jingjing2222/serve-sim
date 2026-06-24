@@ -19,6 +19,7 @@
 import { resolve } from "path";
 import { mkdirSync, writeFileSync, rmSync, readFileSync } from "fs";
 import { spawnSync } from "child_process";
+import { fileURLToPath } from "url";
 import tailwindPlugin from "bun-plugin-tailwind";
 
 const root = import.meta.dir;
@@ -35,9 +36,9 @@ function kb(n: number): string {
 const preactPlugin = {
   name: "preact-alias",
   setup(build: any) {
-    const preactCompat = resolve(root, "node_modules/preact/compat/dist/compat.module.js");
-    const preactCompatClient = resolve(root, "node_modules/preact/compat/client.mjs");
-    const preactJsxRuntime = resolve(root, "node_modules/preact/jsx-runtime/dist/jsxRuntime.module.js");
+    const preactCompat = fileURLToPath(import.meta.resolve("preact/compat"));
+    const preactCompatClient = fileURLToPath(import.meta.resolve("preact/compat/client"));
+    const preactJsxRuntime = fileURLToPath(import.meta.resolve("preact/jsx-runtime"));
     build.onResolve({ filter: /^react-dom\/client$/ }, () => ({ path: preactCompatClient }));
     build.onResolve({ filter: /^react(-dom)?$/ }, () => ({ path: preactCompat }));
     build.onResolve({ filter: /^react\/jsx(-dev)?-runtime$/ }, () => ({ path: preactJsxRuntime }));
